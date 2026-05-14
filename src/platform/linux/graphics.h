@@ -320,7 +320,7 @@ namespace egl {
     static std::optional<sws_t> make(int in_width, int in_height, int out_width, int out_height, gl::tex_t &&tex);
     static std::optional<sws_t> make(int in_width, int in_height, int out_width, int out_height, AVPixelFormat format);
 
-    // Convert the loaded image into the first two framebuffers
+    // Convert the loaded image into the target framebuffers
     int convert(gl::frame_buf_t &fb);
 
     // Make an area of the image black
@@ -339,9 +339,13 @@ namespace egl {
     gl::frame_buf_t cursor_framebuffer;
     gl::frame_buf_t copy_framebuffer;
 
-    // Y - shader, UV - shader, Cursor - shader
-    gl::program_t program[3];
+    // Y, UV, U, V, Cursor shaders
+    gl::program_t program[5];
     gl::buffer_t color_matrix;
+
+    int plane_count;
+    int chroma_log2_width;
+    int chroma_log2_height;
 
     int out_width;
     int out_height;

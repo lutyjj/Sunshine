@@ -16,6 +16,7 @@ extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext_cuda.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/pixdesc.h>
 }
 
 // local includes
@@ -345,8 +346,8 @@ namespace cuda {
       auto hw_frames_ctx = (AVHWFramesContext *) hw_frames_ctx_buf->data;
       sw_format = hw_frames_ctx->sw_format;
 
-      auto nv12_opt = egl::create_target(frame->width, frame->height, sw_format);
-      if (!nv12_opt) {
+      auto target_opt = egl::create_target(frame->width, frame->height, sw_format);
+      if (!target_opt) {
         return -1;
       }
 
@@ -356,7 +357,7 @@ namespace cuda {
       }
 
       this->sws = std::move(*sws_opt);
-      this->nv12 = std::move(*nv12_opt);
+      this->target = std::move(*target_opt);
 
       auto cuda_ctx = (AVCUDADeviceContext *) hw_frames_ctx->device_ctx->hwctx;
 
@@ -367,8 +368,11 @@ namespace cuda {
 
       cuda_ctx->stream = stream.get();
 
-      CU_CHECK(cdf->cuGraphicsGLRegisterImage(&y_res, nv12->tex[0], GL_TEXTURE_2D, CU_GRAPHICS_REGISTER_FLAGS_READ_ONLY), "Couldn't register Y plane texture");
-      CU_CHECK(cdf->cuGraphicsGLRegisterImage(&uv_res, nv12->tex[1], GL_TEXTURE_2D, CU_GRAPHICS_REGISTER_FLAGS_READ_ONLY), "Couldn't register UV plane texture");
+      CU_CHECK(cdf->cuGraphicsGLRegisterImage(&y_res, target->tex[0], GL_TEXTURE_2D, CU_GRAPHICS_REGISTER_FLAGS_READ_ONLY), "Couldn't register Y plane texture");
+      CU_CHECK(cdf->cuGraphicsGLRegisterImage(&u_res, target->tex[1], GL_TEXTURE_2D, CU_GRAPHICS_REGISTER_FLAGS_READ_ONLY), "Couldn't register U plane texture");
+      if (target->tex.size() > 2) {
+        CU_CHECK(cdf->cuGraphicsGLRegisterImage(&v_res, target->tex[2], GL_TEXTURE_2D, CU_GRAPHICS_REGISTER_FLAGS_READ_ONLY), "Couldn't register V plane texture");
+      }
 
       return 0;
     }
@@ -400,16 +404,17 @@ namespace cuda {
 
       // Perform the color conversion and scaling in GL
       sws.load_vram(descriptor, offset_x, offset_y, rgb->tex[0]);
-      sws.convert(nv12->buf);
+      sws.convert(target->buf);
 
       auto fmt_desc = av_pix_fmt_desc_get(sw_format);
 
       // Map the GL textures to read for CUDA
-      CUgraphicsResource resources[2] = {y_res.get(), uv_res.get()};
-      CU_CHECK(cdf->cuGraphicsMapResources(2, resources, stream.get()), "Couldn't map GL textures in CUDA");
+      CUgraphicsResource resources[3] = {y_res.get(), u_res.get(), v_res.get()};
+      auto plane_count = av_pix_fmt_count_planes(sw_format);
+      CU_CHECK(cdf->cuGraphicsMapResources(plane_count, resources, stream.get()), "Couldn't map GL textures in CUDA");
 
       // Copy from the GL textures to the target CUDA frame
-      for (int i = 0; i < 2; i++) {
+      for (int i = 0; i < plane_count; i++) {
         CUDA_MEMCPY2D cpy = {};
         cpy.srcMemoryType = CU_MEMORYTYPE_ARRAY;
         CU_CHECK(cdf->cuGraphicsSubResourceGetMappedArray(&cpy.srcArray, resources[i], 0, 0), "Couldn't get mapped plane array");
@@ -424,7 +429,7 @@ namespace cuda {
       }
 
       // Unmap the textures to allow modification from GL again
-      CU_CHECK(cdf->cuGraphicsUnmapResources(2, resources, stream.get()), "Couldn't unmap GL textures from CUDA");
+      CU_CHECK(cdf->cuGraphicsUnmapResources(plane_count, resources, stream.get()), "Couldn't unmap GL textures from CUDA");
       return 0;
     }
 
@@ -445,7 +450,7 @@ namespace cuda {
     frame_t hwframe;
 
     egl::sws_t sws;
-    egl::nv12_t nv12;
+    egl::nv12_t target;
     AVPixelFormat sw_format;
 
     int height;
@@ -455,7 +460,8 @@ namespace cuda {
     egl::rgb_t rgb;
 
     registered_resource_t y_res;
-    registered_resource_t uv_res;
+    registered_resource_t u_res;
+    registered_resource_t v_res;
 
     int offset_x;
     int offset_y;

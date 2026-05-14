@@ -711,12 +711,18 @@ namespace egl {
    * @return The new RGB texture.
    */
   std::optional<nv12_t> create_target(int width, int height, AVPixelFormat format) {
+    auto plane_count = av_pix_fmt_count_planes(format);
+    if (plane_count != 2 && plane_count != 3) {
+      BOOST_LOG(error) << "Unsupported target pixel format plane count: "sv << format;
+      return std::nullopt;
+    }
+
     nv12_t nv12 {
       EGL_NO_DISPLAY,
       EGL_NO_IMAGE,
       EGL_NO_IMAGE,
-      gl::tex_t::make(2),
-      gl::frame_buf_t::make(2),
+      gl::tex_t::make(plane_count),
+      gl::frame_buf_t::make(plane_count),
     };
 
     GLint y_format;
@@ -738,17 +744,21 @@ namespace egl {
     gl::ctx.BindTexture(GL_TEXTURE_2D, nv12->tex[0]);
     gl::ctx.TexStorage2D(GL_TEXTURE_2D, 1, y_format, width, height);
 
-    gl::ctx.BindTexture(GL_TEXTURE_2D, nv12->tex[1]);
-    gl::ctx.TexStorage2D(GL_TEXTURE_2D, 1, uv_format, width >> fmt_desc->log2_chroma_w, height >> fmt_desc->log2_chroma_h);
+    for (int plane = 1; plane < plane_count; ++plane) {
+      auto plane_format = plane_count == 2 ? uv_format : y_format;
+      gl::ctx.BindTexture(GL_TEXTURE_2D, nv12->tex[plane]);
+      gl::ctx.TexStorage2D(GL_TEXTURE_2D, 1, plane_format, width >> fmt_desc->log2_chroma_w, height >> fmt_desc->log2_chroma_h);
+    }
 
     nv12->buf.bind(std::begin(nv12->tex), std::end(nv12->tex));
 
     GLenum attachments[] {
       GL_COLOR_ATTACHMENT0,
-      GL_COLOR_ATTACHMENT1
+      GL_COLOR_ATTACHMENT1,
+      GL_COLOR_ATTACHMENT2
     };
 
-    for (int x = 0; x < sizeof(attachments) / sizeof(decltype(attachments[0])); ++x) {
+    for (int x = 0; x < plane_count; ++x) {
       gl::ctx.BindFramebuffer(GL_FRAMEBUFFER, nv12->buf[x]);
       gl::ctx.DrawBuffers(1, &attachments[x]);
 
@@ -800,6 +810,9 @@ namespace egl {
 
     sws.in_width = in_width;
     sws.in_height = in_height;
+    sws.plane_count = 2;
+    sws.chroma_log2_width = 1;
+    sws.chroma_log2_height = 1;
 
     sws.offsetX = offsetX_f;
     sws.offsetY = offsetY_f;
@@ -810,14 +823,21 @@ namespace egl {
       const char *sources[] {
         SUNSHINE_SHADERS_DIR "/ConvertUV.frag",
         SUNSHINE_SHADERS_DIR "/ConvertUV.vert",
+        SUNSHINE_SHADERS_DIR "/ConvertU.frag",
+        SUNSHINE_SHADERS_DIR "/ConvertV.frag",
         SUNSHINE_SHADERS_DIR "/ConvertY.frag",
         SUNSHINE_SHADERS_DIR "/Scene.vert",
         SUNSHINE_SHADERS_DIR "/Scene.frag",
       };
 
-      GLenum shader_type[2] {
+      GLenum shader_type[] {
         GL_FRAGMENT_SHADER,
         GL_VERTEX_SHADER,
+        GL_FRAGMENT_SHADER,
+        GL_FRAGMENT_SHADER,
+        GL_FRAGMENT_SHADER,
+        GL_VERTEX_SHADER,
+        GL_FRAGMENT_SHADER,
       };
 
       constexpr auto count = sizeof(sources) / sizeof(const char *);
@@ -828,7 +848,7 @@ namespace egl {
       for (int x = 0; x < count; ++x) {
         auto &compiled_source = compiled_sources[x];
 
-        compiled_source = gl::shader_t::compile(file_handler::read_file(sources[x]), shader_type[x % 2]);
+        compiled_source = gl::shader_t::compile(file_handler::read_file(sources[x]), shader_type[x]);
         gl_drain_errors;
 
         if (compiled_source.has_right()) {
@@ -841,14 +861,14 @@ namespace egl {
         return std::nullopt;
       }
 
-      auto program = gl::program_t::link(compiled_sources[3].left(), compiled_sources[4].left());
+      auto program = gl::program_t::link(compiled_sources[5].left(), compiled_sources[6].left());
       if (program.has_right()) {
         BOOST_LOG(error) << "GL linker: "sv << program.right();
         return std::nullopt;
       }
 
       // Cursor - shader
-      sws.program[2] = std::move(program.left());
+      sws.program[4] = std::move(program.left());
 
       program = gl::program_t::link(compiled_sources[1].left(), compiled_sources[0].left());
       if (program.has_right()) {
@@ -859,7 +879,25 @@ namespace egl {
       // UV - shader
       sws.program[1] = std::move(program.left());
 
-      program = gl::program_t::link(compiled_sources[3].left(), compiled_sources[2].left());
+      program = gl::program_t::link(compiled_sources[5].left(), compiled_sources[2].left());
+      if (program.has_right()) {
+        BOOST_LOG(error) << "GL linker: "sv << program.right();
+        return std::nullopt;
+      }
+
+      // U - shader
+      sws.program[2] = std::move(program.left());
+
+      program = gl::program_t::link(compiled_sources[5].left(), compiled_sources[3].left());
+      if (program.has_right()) {
+        BOOST_LOG(error) << "GL linker: "sv << program.right();
+        return std::nullopt;
+      }
+
+      // V - shader
+      sws.program[3] = std::move(program.left());
+
+      program = gl::program_t::link(compiled_sources[5].left(), compiled_sources[4].left());
       if (program.has_right()) {
         BOOST_LOG(error) << "GL linker: "sv << program.right();
         return std::nullopt;
@@ -901,6 +939,8 @@ namespace egl {
 
     sws.program[0].bind(sws.color_matrix);
     sws.program[1].bind(sws.color_matrix);
+    sws.program[2].bind(sws.color_matrix);
+    sws.program[3].bind(sws.color_matrix);
 
     gl::ctx.BlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
@@ -954,7 +994,14 @@ namespace egl {
     gl::ctx.BindTexture(GL_TEXTURE_2D, tex[0]);
     gl::ctx.TexStorage2D(GL_TEXTURE_2D, 1, gl_format, in_width, in_height);
 
-    return make(in_width, in_height, out_width, out_height, std::move(tex));
+    auto sws = make(in_width, in_height, out_width, out_height, std::move(tex));
+    if (sws) {
+      sws->plane_count = av_pix_fmt_count_planes(format);
+      sws->chroma_log2_width = fmt_desc->log2_chroma_w;
+      sws->chroma_log2_height = fmt_desc->log2_chroma_h;
+    }
+
+    return sws;
   }
 
   void sws_t::load_ram(platf::img_t &img) {
@@ -981,7 +1028,7 @@ namespace egl {
       GLenum attachment = GL_COLOR_ATTACHMENT0;
 
       gl::ctx.BindFramebuffer(GL_FRAMEBUFFER, cursor_framebuffer[0]);
-      gl::ctx.UseProgram(program[2].handle());
+      gl::ctx.UseProgram(program[4].handle());
 
       // When a copy has already been made...
       if (!copy) {
@@ -1028,10 +1075,11 @@ namespace egl {
 
     GLenum attachments[] {
       GL_COLOR_ATTACHMENT0,
-      GL_COLOR_ATTACHMENT1
+      GL_COLOR_ATTACHMENT1,
+      GL_COLOR_ATTACHMENT2
     };
 
-    for (int x = 0; x < sizeof(attachments) / sizeof(decltype(attachments[0])); ++x) {
+    for (int x = 0; x < plane_count; ++x) {
       gl::ctx.BindFramebuffer(GL_FRAMEBUFFER, fb[x]);
       gl::ctx.DrawBuffers(1, &attachments[x]);
 
@@ -1043,8 +1091,16 @@ namespace egl {
       }
 #endif
 
-      gl::ctx.UseProgram(program[x].handle());
-      gl::ctx.Viewport(offsetX / (x + 1), offsetY / (x + 1), out_width / (x + 1), out_height / (x + 1));
+      auto program_index = plane_count == 3 ? x + 1 : x;
+      if (x == 0) {
+        program_index = 0;
+      }
+
+      auto divisor_x = x == 0 ? 1 : (1 << chroma_log2_width);
+      auto divisor_y = x == 0 ? 1 : (1 << chroma_log2_height);
+
+      gl::ctx.UseProgram(program[program_index].handle());
+      gl::ctx.Viewport(offsetX / divisor_x, offsetY / divisor_y, out_width / divisor_x, out_height / divisor_y);
       gl::ctx.DrawArrays(GL_TRIANGLES, 0, 3);
     }
 
