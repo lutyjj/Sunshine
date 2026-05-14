@@ -961,6 +961,23 @@ namespace rtsp_stream {
     args.try_emplace("x-ss-video[0].intraRefresh"sv, "0"sv);
     args.try_emplace("x-nv-video[0].clientRefreshRateX100"sv, "0"sv);
 
+    auto get_arg_or_empty = [&args](std::string_view key) -> std::string_view {
+      auto it = args.find(key);
+      return it == args.end() ? ""sv : it->second;
+    };
+
+    BOOST_LOG(info) << "RTSP ANNOUNCE video request: client="sv << client
+                    << ", viewport="sv << get_arg_or_empty("x-nv-video[0].clientViewportWd"sv)
+                    << "x"sv << get_arg_or_empty("x-nv-video[0].clientViewportHt"sv)
+                    << ", maxFPS="sv << get_arg_or_empty("x-nv-video[0].maxFPS"sv)
+                    << ", refreshX100="sv << get_arg_or_empty("x-nv-video[0].clientRefreshRateX100"sv)
+                    << ", videoFormat="sv << get_arg_or_empty("x-nv-vqos[0].bitStreamFormat"sv)
+                    << ", dynamicRangeMode="sv << get_arg_or_empty("x-nv-video[0].dynamicRangeMode"sv)
+                    << ", encoderCscMode="sv << get_arg_or_empty("x-nv-video[0].encoderCscMode"sv)
+                    << ", chromaSamplingType="sv << get_arg_or_empty("x-ss-video[0].chromaSamplingType"sv)
+                    << ", mlFeatureFlags="sv << get_arg_or_empty("x-ml-general.featureFlags"sv)
+                    << ", nvFeatureFlags="sv << get_arg_or_empty("x-nv-general.featureFlags"sv);
+
     stream::config_t config;
 
     std::int64_t configuredBitrateKbps;
